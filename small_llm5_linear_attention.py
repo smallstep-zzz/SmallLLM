@@ -1,58 +1,73 @@
-"""SmallLLM 5: linear_attention.  python small_llm5_*.py [--samples N]
-+ linear attention (on top of v4): softmax attention replaced by phi(x)=elu(x)+1 linear attention.
-The per-layer cache is a constant-size state (S[1,H,D,D], z[1,H,1,D]) instead of a growing K/V buffer.
-prefill/decode graphs as in v4; decode returns the updated state, which simply replaces the old one.
+"""SmallLLM 5: linear_attention.  실행: python small_llm5_*.py [--samples N]
++ 선형 어텐션 (v4 위에): softmax 어텐션을 phi(x)=elu(x)+1 선형 어텐션으로 교체.
+레이어별 캐시가 커지는 K/V 버퍼 대신 크기가 일정한 상태 (S[1,H,D,D], z[1,H,1,D])가 된다.
+prefill/decode 그래프 구조는 v4와 같고, decode는 갱신된 상태를 돌려주어 이전 상태를 대체한다.
 """
-import argparse
-from pathlib import Path
+import argparse  # 명령행 인자(--samples) 처리
+from pathlib import Path  # 파일 이름으로부터 ONNX 출력 이름을 만들 때 사용
 
-import numpy as np
+import numpy as np  # onnxruntime 입출력(numpy 배열) 변환 및 오차 비교
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-from datasets import load_dataset
-from transformers import AutoTokenizer
+import torch.nn.functional as F  # pad, elu, silu 같은 함수형 연산
+from datasets import load_dataset  # HuggingFace 데이터셋(스트리밍) 로드
+from transformers import AutoTokenizer  # GPT-2 토크나이저
 
+# GPU가 있으면 GPU, 없으면 CPU에서 학습/생성한다.
 DEVICE = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
+# 학습 샘플의 최대 토큰 길이 = 모델의 최대 문맥 길이 = 정적 ONNX 입력 길이.
 MAX_TOKEN_LEN = 128
-PREFILL, DECODE = "small_llm5_linear_attention_prefill.onnx", "small_llm5_linear_attention_decode.onnx"  # written to the current directory
+# prefill 그래프 / decode 그래프 ONNX 출력 파일 이름 (현재 디렉터리에 저장).
+PREFILL, DECODE = "small_llm5_linear_attention_prefill.onnx", "small_llm5_linear_attention_decode.onnx"
 
 
 
 class FeedForward(nn.Module):
+    """위치별 피드포워드 신경망: Linear(E->H) -> ReLU -> Linear(H->E).
+    토큰마다 독립적으로 적용되며(토큰 간 정보 교환 없음) 비선형 변환 용량을 담당한다."""
+
     def __init__(self, embedding_dim, hidden_dim):
         super().__init__()
         self.layers = nn.Sequential(
-            nn.Linear(embedding_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, embedding_dim))
+            nn.Linear(embedding_dim, hidden_dim),   # 차원 확장
+            nn.ReLU(),                              # 비선형 활성화
+            nn.Linear(hidden_dim, embedding_dim))   # 원래 차원으로 복귀
 
     def forward(self, x):
         return self.layers(x)
 
 
+
 class MoEFeedForward(nn.Module):
-    """Top-k routed experts. Dense dispatch (every expert runs, outputs are
-    weighted by a sparse gate) so the graph is static -- no data-dependent
-    shapes/gather, which NPU compilers handle poorly."""
+    """Mixture-of-Experts FFN: 토큰마다 router가 전문가(expert) 중 top-k개를 고르고,
+    선택된 전문가 출력을 softmax 가중치로 합친다.
+
+    Dense dispatch: 모든 전문가를 항상 계산하고, 선택되지 않은 전문가의 가중치를 0으로 둔다.
+    그래서 그래프가 정적(static)이다. 선택된 토큰만 모으는 gather/scatter 방식은
+    shape가 입력에 따라 변하는 동적 연산이라 NPU 컴파일러가 잘 처리하지 못한다."""
 
     def __init__(self, embedding_dim, hidden_dim, num_experts=4, top_k=2):
         super().__init__()
         self.top_k = top_k
-        self.router = nn.Linear(embedding_dim, num_experts)
+        self.router = nn.Linear(embedding_dim, num_experts)    # 토큰 -> 전문가별 점수
         self.experts = nn.ModuleList(
             [FeedForward(embedding_dim, hidden_dim) for _ in range(num_experts)])
 
     def forward(self, x):
+        # 전문가별 점수 중 상위 top_k개의 점수(topv)와 전문가 번호(topi)를 고른다. [B,T,top_k]
         topv, topi = self.router(x).topk(self.top_k, dim=-1)
+        # gate[B,T,num_experts]: 선택된 전문가 자리에만 softmax 가중치, 나머지는 0
         gate = torch.zeros(*x.shape[:-1], len(self.experts), dtype=x.dtype, device=x.device)
         gate = gate.scatter(-1, topi, topv.softmax(-1))
+        # 모든 전문가 출력을 gate 가중치로 합산 (가중치 0인 전문가는 결과에 영향 없음)
         return sum(gate[..., e:e + 1] * ex(x) for e, ex in enumerate(self.experts))
 
 
+
 class LinearAttention(nn.Module):
-    """Causal linear attention, phi(x)=elu(x)+1. Cache = per-layer state (S[D,D], z[1,D]);
-    constant size, so decode needs no growing/shifting buffer."""
+    """인과적 선형 어텐션, 특징 맵 phi(x) = elu(x) + 1 (항상 양수).
+    softmax 대신 phi(q)·(sum phi(k)^T v) / phi(q)·(sum phi(k)) 를 계산한다.
+    캐시는 레이어마다 크기가 일정한 상태 (S[D,D], z[1,D])이다 (길이가 늘어도 커지지 않음)."""
 
     def __init__(self, embedding_dim, num_heads):
         super().__init__()
@@ -64,26 +79,30 @@ class LinearAttention(nn.Module):
         B, T, E = x.shape
         q, k, v = (t.view(B, T, self.h, self.d).transpose(1, 2)
                    for t in self.qkv(x).chunk(3, dim=-1))
-        q, k = F.elu(q) + 1, F.elu(k) + 1
-        if pos is not None:  # decode (T=1): recurrent update
-            S1 = past[0] + k.transpose(-1, -2) @ v
-            z1 = past[1] + k
-            y = (q @ S1) / (q @ z1.transpose(-1, -2) + 1e-6)
+        q, k = F.elu(q) + 1, F.elu(k) + 1   # 특징 맵 (양수 보장 -> 분모가 0이 되지 않음)
+        if pos is not None:  # decode (T=1): 재귀(recurrent) 형태로 상태 갱신
+            S1 = past[0] + k.transpose(-1, -2) @ v   # S += phi(k)^T v   [B,H,D,D]
+            z1 = past[1] + k                         # z += phi(k)       [B,H,1,D]
+            y = (q @ S1) / (q @ z1.transpose(-1, -2) + 1e-6)   # 정규화된 어텐션 출력
             return self.out(y.transpose(1, 2).reshape(B, T, E)), (S1, z1)
+        # 전체(학습/prefill) 계산: 병렬 형태. 하삼각 마스크로 미래 토큰을 제외한다.
         A = (q @ k.transpose(-1, -2)) * torch.ones(T, T, device=x.device).tril()
         y = (A @ v) / (A.sum(-1, keepdim=True) + 1e-6)
         state = None
-        if last is not None:  # prefill: state over the non-padded tokens (index <= last)
+        if last is not None:  # prefill: padding이 아닌 토큰(index <= last)들로 최종 상태를 만든다
             w = (torch.arange(T, device=x.device) <= last).to(x.dtype).view(1, 1, T, 1)
             state = ((k * w).transpose(-1, -2) @ v, (k * w).sum(2, keepdim=True))
         return self.out(y.transpose(1, 2).reshape(B, T, E)), state
 
 
+
 class KVBlock(nn.Module):
+    """Post-norm 블록(어텐션 -> FFN). pos/last 같은 추가 인자는 **kw로 어텐션에 그대로 전달한다."""
+
     def __init__(self, embedding_dim, hidden_dim, num_heads):
         super().__init__()
         self.attention = LinearAttention(embedding_dim, num_heads)
-        self.ffn = MoEFeedForward(embedding_dim, hidden_dim)
+        self.ffn = MoEFeedForward(embedding_dim, hidden_dim)   # FFN 자리에 MoE 사용
         self.norm1 = nn.LayerNorm(embedding_dim)
         self.norm2 = nn.LayerNorm(embedding_dim)
 
@@ -95,11 +114,13 @@ class KVBlock(nn.Module):
 
 
 class SmallLLMKV(nn.Module):
+    """prefill/decode를 지원하는 SmallLLM. 캐시는 레이어마다 어텐션이 정한 형태를 따른다."""
+
     def __init__(self, vocab_size, embedding_dim=128, hidden_dim=256,
                  num_heads=4, num_layers=4, max_seq_len=128):
         super().__init__()
         self.max_seq_len, self.num_layers = max_seq_len, num_layers
-        self.num_heads, self.head_dim = num_heads, embedding_dim // num_heads
+        self.num_heads, self.head_dim = num_heads, embedding_dim // num_heads   # ONNX 캐시 shape 계산용
         self.embedding = nn.Embedding(vocab_size, embedding_dim)
         self.position_embedding = nn.Embedding(max_seq_len, embedding_dim)
         self.blocks = nn.ModuleList(
@@ -107,9 +128,9 @@ class SmallLLMKV(nn.Module):
         self.linear = nn.Linear(embedding_dim, vocab_size)
 
     def forward(self, x, past=None, pos=None, last=None):
-        """Returns (logits, presents). No pos/last: plain full forward (training).
-        last [1] (prefill): index of the last real token of the right-padded input; only its
-        logits are returned. pos [1] (decode): absolute position of the single input token."""
+        """반환: (logits, presents). pos/last가 없으면 일반 전체 forward(학습용).
+        last [1] (prefill): 오른쪽 padding된 입력에서 마지막 실제 토큰의 index. 그 위치의 logits만 반환.
+        pos [1] (decode): 입력 토큰 1개의 절대 위치."""
         positions = pos if pos is not None else torch.arange(x.size(1), device=x.device)
         h = self.embedding(x) + self.position_embedding(positions)
         presents = []
@@ -117,14 +138,16 @@ class SmallLLMKV(nn.Module):
             h, kv = blk(h, None if past is None else past[i], pos=pos, last=last)
             presents.append(kv)
         if last is not None:
-            h = h.index_select(1, last)
+            h = h.index_select(1, last)   # prefill: LM head 연산량을 줄이려고 마지막 위치만 선택
         return self.linear(h), presents
 
 
 
 class PDWrap(nn.Module):
-    """ONNX wrapper for v4/v5. prefill: (input_ids[1,P], last_idx[1]) -> (logits, cache...)
-    decode: (input_ids[1,1], pos[1], cache...) -> (logits, cache'...). Cache is flat per layer."""
+    """v4 이후 ONNX 래퍼. 같은 모델로 두 개의 정적 그래프를 만든다.
+    prefill: (input_ids[1,P], last_idx[1]) -> (logits, 캐시...)
+    decode : (input_ids[1,1], pos[1], 캐시...) -> (logits, 갱신된 캐시...)
+    캐시는 레이어별 두 텐서를 평평하게 펼친 목록이다."""
 
     def __init__(self, model, decode):
         super().__init__()
@@ -139,63 +162,77 @@ class PDWrap(nn.Module):
         return (logits, *[t for kv in pres for t in kv])
 
 
+
 def torch_fns(model):
+    """PyTorch 모델을 prefill/decode 함수 쌍으로 감싼다 (onnxruntime 버전과 같은 호출 형태)."""
     def prefill(ids, last):
         logits, pres = model(ids, last=last)
         return logits, [t for kv in pres for t in kv]
 
     def decode(tok, pos, cache):
+        # 평평한 캐시 목록을 (a, b) 쌍으로 되돌려 모델에 넣는다
         logits, pres = model(tok, list(zip(cache[0::2], cache[1::2])), pos=pos)
         return logits, [t for kv in pres for t in kv]
     return prefill, decode
 
 
+
 def run_pd(prefill, decode, ids, n_new, eos=None):
-    """Greedy generation host loop shared by torch and onnxruntime. Static shapes only:
-    the prompt is right-padded to P; the cache is a constant-size state that is simply replaced."""
+    """PyTorch와 onnxruntime이 함께 쓰는 greedy 생성 호스트 루프. 정적 shape만 사용한다:
+    프롬프트는 길이 P로 오른쪽 padding하고, 캐시는 크기가 일정한 상태이고 매 스텝 통째로 교체한다."""
     P, n, dev = MAX_TOKEN_LEN, ids.size(1), ids.device
+    # 1) prefill: padding된 프롬프트를 한 번에 처리해 마지막 실제 토큰(n-1)의 logits와 캐시를 얻는다
     logits, cache = prefill(F.pad(ids, (0, P - n)), torch.tensor([n - 1], device=dev))
     out = []
+    # 2) decode: 위치 n부터 최대 P-1까지, 토큰 1개씩 생성
     for pos in range(n, min(n + n_new, P)):
-        tok = logits.reshape(-1).argmax().view(1, 1)
+        tok = logits.reshape(-1).argmax().view(1, 1)   # 다음 토큰 선택(greedy)
         out.append(tok.item())
         if tok.item() == eos:
             break
         logits, pres = decode(tok, torch.tensor([pos], device=dev), cache)
+        # 선형 어텐션: 갱신된 상태가 이전 상태를 그대로 대체한다 (버퍼 쓰기 불필요)
         cache = pres
     return out
 
 
 
-# ------------------------------------------------------------ train / generate
+# ------------------------------------------------------------ 학습 / 생성
 def train(model, optimizer, criterion, data, epochs):
+    """배치 크기 1로 한 샘플씩 next-token 예측 학습을 한다. 1 epoch 평균 loss를 출력한다."""
     model.train()
     for epoch in range(epochs):
         total_loss, steps = 0.0, 0
         for sample in data:
+            # 토큰 길이를 MAX_TOKEN_LEN+1로 자른다 (입력 128개 + 정답 128개를 한 칸씩 어긋나게 만들기 위해)
             tokens = torch.tensor(sample["input_ids"][:MAX_TOKEN_LEN + 1],
                                   dtype=torch.long, device=DEVICE)
-            if tokens.numel() < 2:
+            if tokens.numel() < 2:   # 입력/정답을 만들 수 없는 너무 짧은 샘플은 건너뛴다
                 continue
+            # 입력은 마지막 토큰을 뺀 것, 정답은 첫 토큰을 뺀 것 (다음 토큰 예측). 모양 [1, T]
             x, target = tokens[:-1].unsqueeze(0), tokens[1:].unsqueeze(0)
             optimizer.zero_grad()
             output = model(x)
+            # KV-cache 모델은 (logits, presents)를 돌려주므로 logits만 사용한다
             if isinstance(output, tuple):
                 output = output[0]
+            # logits [1,T,vocab] 와 정답 [1,T] 를 펼쳐서 cross-entropy 계산
             loss = criterion(output.reshape(-1, output.size(-1)), target.reshape(-1))
             loss.backward()
             optimizer.step()
             total_loss += loss.item()
             steps += 1
-            if steps % 1000 == 0:
+            if steps % 1000 == 0:   # 진행 상황 출력
                 print(f"  step {steps}, avg loss {total_loss / steps:.4f}", flush=True)
         if steps == 0:
             raise RuntimeError("학습 데이터가 없습니다.")
         print(f"Epoch {epoch + 1}/{epochs}, Loss: {total_loss / steps:.4f}")
 
 
+
 @torch.no_grad()
 def generate(model, tokenizer, prompt, max_new_tokens=100):
+    """prefill + decode 루프(run_pd)로 greedy 생성한다. ONNX 실행과 같은 경로를 PyTorch로 재현한 것."""
     model.eval()
     ids = torch.tensor([tokenizer.encode(prompt, add_special_tokens=False)],
                        dtype=torch.long, device=DEVICE)[:, -model.max_seq_len:]
@@ -206,34 +243,38 @@ def generate(model, tokenizer, prompt, max_new_tokens=100):
 
 
 def export_pd(model):
+    """prefill / decode 두 개의 정적 ONNX를 내보내고, 세 경로의 생성 토큰이 일치하는지 검증한다."""
     import onnxruntime as ort
     model = model.cpu().eval()
     P, L, H, D = model.max_seq_len, model.num_layers, model.num_heads, model.head_dim
+    # 레이어별 캐시 텐서의 shape 목록: 상태 S [1,H,D,D], z [1,H,1,D]
     shapes = [(1, H, D, D), (1, H, 1, D)]
-    cin = [f"past_{n}_{i}" for i in range(L) for n in "sz"]
-    cout = [f"present_{n}_{i}" for i in range(L) for n in "sz"]
-    cache = [torch.zeros(s) for _ in range(L) for s in shapes]
+    cin = [f"past_{n}_{i}" for i in range(L) for n in "sz"]       # decode 입력 이름
+    cout = [f"present_{n}_{i}" for i in range(L) for n in "sz"]   # 캐시 출력 이름
+    cache = [torch.zeros(s) for _ in range(L) for s in shapes]            # trace용 더미 캐시
+    # prefill 그래프: 입력 [1,P] 고정 + 마지막 토큰 index, 출력 logits + 캐시
     torch.onnx.export(PDWrap(model, False), (torch.randint(0, 1000, (1, P)), torch.tensor([7])), PREFILL,
                       input_names=["input_ids", "last_idx"], output_names=["logits"] + cout,
                       opset_version=17, dynamo=False)
+    # decode 그래프: 토큰 1개 + 위치 + 캐시 입력, 출력 logits + 새 캐시
     torch.onnx.export(PDWrap(model, True), (torch.zeros(1, 1, dtype=torch.long), torch.tensor([7]), *cache), DECODE,
                       input_names=["input_ids", "pos"] + cin, output_names=["logits"] + cout,
                       opset_version=17, dynamo=False)
 
     sp = ort.InferenceSession(PREFILL, providers=["CPUExecutionProvider"])
     sd = ort.InferenceSession(DECODE, providers=["CPUExecutionProvider"])
-    T = lambda a: torch.from_numpy(np.array(a))
+    T = lambda a: torch.from_numpy(np.array(a))   # onnxruntime 출력(numpy) -> torch 복사본
 
-    def o_prefill(ids, last):
+    def o_prefill(ids, last):   # onnxruntime으로 prefill 실행
         o = sp.run(None, {"input_ids": ids.numpy(), "last_idx": last.numpy()})
         return T(o[0]), [T(x) for x in o[1:]]
 
-    def o_decode(tok, pos, cache):
+    def o_decode(tok, pos, cache):   # onnxruntime으로 decode 실행
         o = sd.run(None, {"input_ids": tok.numpy(), "pos": pos.numpy(),
                           **{n: c.numpy() for n, c in zip(cin, cache)}})
         return T(o[0]), [T(x) for x in o[1:]]
 
-    # greedy tokens: full-recompute reference == torch prefill/decode == onnxruntime prefill/decode
+    # 검증: (1) 매번 전체 재계산한 greedy 결과 == (2) PyTorch prefill/decode == (3) onnxruntime prefill/decode
     ids, N = torch.randint(0, 1000, (1, 12)), 10
     with torch.no_grad():
         ref = ids
@@ -248,19 +289,22 @@ def export_pd(model):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--samples", type=int, default=30_000)
+    ap.add_argument("--samples", type=int, default=30_000)   # 학습에 쓸 샘플 수 (스모크 테스트는 작게)
     a = ap.parse_args()
 
+    # 토크나이저와 TinyStories 데이터셋 준비: 스트리밍 + 셔플 후 samples개만 사용
     tokenizer = AutoTokenizer.from_pretrained("gpt2")
     dataset = (load_dataset("roneneldan/TinyStories", split="train", streaming=True)
                .shuffle(seed=42, buffer_size=10_000).take(a.samples))
     tokenized = dataset.map(lambda ex: tokenizer(ex["text"], truncation=False,
                                                  add_special_tokens=False))
 
+    # 모델 하이퍼파라미터 (작은 모델: 임베딩 128, 4 layer)
     kw = dict(vocab_size=len(tokenizer), embedding_dim=128, hidden_dim=256,
               num_heads=4, num_layers=4, max_seq_len=MAX_TOKEN_LEN)
     model = SmallLLMKV(**kw).to(DEVICE)
 
+    # 1 epoch 학습 -> 샘플 문장 생성 -> ONNX 내보내기(+ 검증)
     train(model, torch.optim.Adam(model.parameters(), lr=0.001),
           nn.CrossEntropyLoss(), tokenized, epochs=1)
     print(generate(model, tokenizer, "John and Sarah were playing together in", MAX_TOKEN_LEN))
