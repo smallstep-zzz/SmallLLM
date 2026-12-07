@@ -19,4 +19,4 @@ python small_llm1_default.py [--samples N]   # one file per variant, each standa
 9. small_llm9_swiglu.py: + SwiGLU
 10. small_llm10_deep.py: + deeper blocks (3 attention + 3 MLP layers per block, each with a residual)
 
-ONNX models (versions 1-5): https://huggingface.co/softandsweet/SmallLLM
+ONNX models: https://huggingface.co/softandsweet/SmallLLM
