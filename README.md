@@ -19,6 +19,7 @@ python small_llm1_default.py [--samples N]   # one file per variant, each standa
 9. small_llm9_swiglu.py: + SwiGLU
 10. small_llm10_deep.py: + deeper blocks (3 attention + 3 MLP layers per block, each with a residual)
 11. small_llm11_dust.py: standalone experiment (not the LLM): 5-layer dense net trained only with [Dust](https://qlabs.sh/research/dust) perturbations, compared with backprop (`--steps N`)
+11b. small_llm11_dust2_multilayer.py: 11 with all layers perturbed at once (vs one layer at a time) and compared against both
 12. small_llm12_calculator.py: version 10 + calculator module (the Dust-trained net of 11, frozen): fed from block 1, concatenated back before block 4
 
 bench_dense5.py: CPU vs GPU timing of the 5-layer dense net from 11
