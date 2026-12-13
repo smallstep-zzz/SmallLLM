@@ -318,3 +318,12 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# ===== 실험 결과 =====
+# 조건: TinyStories 30,000샘플, 1 epoch, 배치 1, Adam lr 0.001, RTX 4060 Laptop(CUDA). 시드를 고정하지 않아 같은 코드도
+# 실행마다 Loss가 달라지고, 각 버전을 1번씩만 돌렸으므로 약 0.05 이하의 차이는 잡음일 수 있다.
+# - 학습 Loss 3.2202. prefill/decode 분리는 추론 방식이라 모델 자체는 3번(MoE)과 같다.
+# - ONNX: small_llm4_prefill.onnx 57,163,544 B, small_llm4_decode.onnx 57,098,053 B
+# - 검증: 전체 재계산 / PyTorch prefill+decode / onnxruntime prefill+decode의 greedy 생성 토큰이 모두 일치
+# - 학습 시간은 측정하지 않았다.

@@ -187,3 +187,13 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# ===== 실험 결과 =====
+# 조건: TinyStories 30,000샘플, 1 epoch, 배치 1, Adam lr 0.001, RTX 4060 Laptop(CUDA). 시드를 고정하지 않아 같은 코드도
+# 실행마다 Loss가 달라지고, 각 버전을 1번씩만 돌렸으므로 약 0.05 이하의 차이는 잡음일 수 있다.
+# - 학습 Loss 3.2644 (재학습 결과. 처음 학습한 값은 로그가 잘려 남아 있지 않다)
+# - 학습 시간 약 12분 45초 (765초). 재학습 중 다른 GPU 작업이 겹쳐 실제보다 길 수 있다.
+# - ONNX: small_llm1_default.onnx 54,248,151 B. onnxruntime과의 최대 절대 오차 1.14e-05
+# - 생성 예: "John and Sarah were playing together in the park. They had a big, red ball, and a big dog named Max..."
+#   (같은 문장이 반복되는 것은 greedy 생성과 1 epoch 학습의 특성)

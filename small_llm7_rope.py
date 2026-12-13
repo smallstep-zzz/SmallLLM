@@ -333,3 +333,12 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# ===== 실험 결과 =====
+# 조건: TinyStories 30,000샘플, 1 epoch, 배치 1, Adam lr 0.001, RTX 4060 Laptop(CUDA). 시드를 고정하지 않아 같은 코드도
+# 실행마다 Loss가 달라지고, 각 버전을 1번씩만 돌렸으므로 약 0.05 이하의 차이는 잡음일 수 있다.
+# - 학습 Loss 3.0966. 6번 3.2763 대비 -0.180 (위치 임베딩을 RoPE로 바꾼 뒤 가장 크게 좋아진 단계)
+# - ONNX: small_llm7_rope_prefill.onnx 57,096,410 B, small_llm7_rope_decode.onnx 56,801,182 B
+# - 검증: greedy 생성 토큰이 전체 재계산 / PyTorch / onnxruntime에서 일치
+# - 학습 시간 약 14분 30초 (ONNX 파일 생성 시각 차이로 추정한 값)

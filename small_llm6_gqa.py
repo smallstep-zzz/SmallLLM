@@ -318,3 +318,12 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# ===== 실험 결과 =====
+# 조건: TinyStories 30,000샘플, 1 epoch, 배치 1, Adam lr 0.001, RTX 4060 Laptop(CUDA). 시드를 고정하지 않아 같은 코드도
+# 실행마다 Loss가 달라지고, 각 버전을 1번씩만 돌렸으므로 약 0.05 이하의 차이는 잡음일 수 있다.
+# - 학습 Loss 3.2763. 5번 3.2568 대비 +0.020 (잡음 수준. GQA는 KV 상태 크기를 절반으로 줄이는 것이 목적)
+# - ONNX: small_llm6_gqa_prefill.onnx 57,115,685 B, small_llm6_gqa_decode.onnx 56,835,502 B
+# - 검증: greedy 생성 토큰이 전체 재계산 / PyTorch / onnxruntime에서 일치
+# - 학습 시간은 측정하지 않았다.

@@ -313,3 +313,13 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# ===== 실험 결과 =====
+# 조건: TinyStories 30,000샘플, 1 epoch, 배치 1, Adam lr 0.001, RTX 4060 Laptop(CUDA). 시드를 고정하지 않아 같은 코드도
+# 실행마다 Loss가 달라지고, 각 버전을 1번씩만 돌렸으므로 약 0.05 이하의 차이는 잡음일 수 있다.
+# - 학습 Loss 3.2568. 4번 3.2202 대비 +0.037 (softmax 어텐션을 선형 어텐션으로 바꾼 대가로 보이나 1회 실행이라 단정할 수 없다)
+# - ONNX: small_llm5_linear_attention_prefill.onnx 57,374,104 B, ..._decode.onnx 57,093,877 B
+#   캐시가 시퀀스 길이와 무관한 고정 크기 상태(S, z)다.
+# - 검증: greedy 생성 토큰이 전체 재계산 / PyTorch / onnxruntime에서 일치
+# - 학습 시간 약 11분 30초 (ONNX 파일 생성 시각 차이로 추정한 값)

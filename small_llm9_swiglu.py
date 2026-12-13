@@ -344,3 +344,12 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# ===== 실험 결과 =====
+# 조건: TinyStories 30,000샘플, 1 epoch, 배치 1, Adam lr 0.001, RTX 4060 Laptop(CUDA). 시드를 고정하지 않아 같은 코드도
+# 실행마다 Loss가 달라지고, 각 버전을 1번씩만 돌렸으므로 약 0.05 이하의 차이는 잡음일 수 있다.
+# - 학습 Loss 3.0293. 8번 3.0833 대비 -0.054
+# - ONNX: small_llm9_swiglu_prefill.onnx 59,171,816 B, small_llm9_swiglu_decode.onnx 58,876,601 B (FFN 가지가 3개라 약 2MB 커짐)
+# - 검증: greedy 생성 토큰이 전체 재계산 / PyTorch / onnxruntime에서 일치
+# - 학습 시간 약 16분 40초 (ONNX 파일 생성 시각 차이로 추정한 값)

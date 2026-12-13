@@ -356,3 +356,14 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# ===== 실험 결과 =====
+# 조건: TinyStories 30,000샘플, 1 epoch, 배치 1, Adam lr 0.001, RTX 4060 Laptop(CUDA). 시드를 고정하지 않아 같은 코드도
+# 실행마다 Loss가 달라지고, 각 버전을 1번씩만 돌렸으므로 약 0.05 이하의 차이는 잡음일 수 있다.
+# - 학습 Loss 2.9500. 9번 3.0293 대비 -0.079 (블록당 어텐션 3층 + MLP 3층으로 층 수를 3배로 늘렸는데 개선 폭은 작다.
+#   1 epoch, 배치 1 학습이라 늘어난 층이 충분히 학습되지 않았을 수 있다)
+# - ONNX: small_llm10_deep_prefill.onnx 74,210,116 B, small_llm10_deep_decode.onnx 73,321,277 B (약 18MB 증가)
+#   어텐션 상태 캐시는 12쌍(텐서 24개)이다.
+# - 검증: greedy 생성 토큰이 전체 재계산 / PyTorch / onnxruntime에서 일치
+# - 학습 시간은 측정하지 않았다.

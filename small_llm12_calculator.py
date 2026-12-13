@@ -466,3 +466,14 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# ===== 실험 결과 =====
+# 조건: TinyStories 30,000샘플, 1 epoch, 배치 1, Adam lr 0.001, RTX 4060 Laptop(CUDA). 시드를 고정하지 않아 같은 코드도
+# 실행마다 Loss가 달라지고, 각 버전을 1번씩만 돌렸으므로 약 0.05 이하의 차이는 잡음일 수 있다.
+# - 계산기(11번의 5층 Dense) Dust 학습: 평가 MSE 0.000010 (a+b, a-b, a*b)
+# - 학습 Loss 2.9765. 10번 2.9500 대비 +0.027 (잡음 수준이며 계산기가 언어 모델 성능에 도움이 된다는 증거는 없다)
+# - ONNX: small_llm12_calculator_prefill.onnx 74,417,852 B, small_llm12_calculator_decode.onnx 73,529,013 B
+#   (10번보다 각각 약 0.2MB 증가: 입력 투영, 계산기, 합치는 Linear)
+# - 검증: greedy 생성 토큰이 전체 재계산 / PyTorch / onnxruntime에서 일치. 학습 후 계산기 가중치가 그대로인 것도 확인(assert)
+# - 학습 시간은 측정하지 않았다.
