@@ -1,4 +1,4 @@
-"""SmallLLM 13: 섭동으로 학습하는 이진 회로를 기존 망에 '덧붙이기'.  실행: python small_llm13_perturb_circuit.py [--seeds N] [--width W] [--smoke]
+"""SmallLLM 13: 섭동으로 학습하는 이진 회로를 기존 망에 '덧붙이기'.  실행: python small_llm13_perturb_circuit.py [--seeds N] [--width W] [--smoke] [--tune-circuit-lr]
 
 질문: 역전파를 쓰지 않는 섭동 학습 분기를 기존 망에 추가하면 역전파만 쓴 것보다 정확해지는가?
 
@@ -156,13 +156,17 @@ def accuracy(net, x, y):
     return sum((net(x[i:i + 8192]).argmax(-1) == y[i:i + 8192]).sum().item() for i in range(0, len(x), 8192)) / len(x)
 
 
-def train(method, seed, data, cfg):
+def train(method, seed, data, cfg, circuit_lr=LR):
     """반환: (val이 가장 좋았던 epoch의 test 정확도, 그때의 val 정확도)."""
     (xtr, ytr), va, te = data
     if cfg["n_train"]:
         xtr, ytr = xtr[:cfg["n_train"]], ytr[:cfg["n_train"]]
     net = Net(method, seed).to(DEVICE)
-    opt = torch.optim.AdamW([p for p in net.parameters() if p.requires_grad], lr=LR, weight_decay=WD)
+    circuit = set(net.branch.parameters()) if method == "dust" else set()   # dust 회로만 학습률을 따로 둔다
+    groups = [{"params": [p for p in net.parameters() if p.requires_grad and p not in circuit]}]
+    if circuit:
+        groups.append({"params": list(net.branch.parameters()), "lr": circuit_lr})
+    opt = torch.optim.AdamW(groups, lr=LR, weight_decay=WD)
     steps = len(xtr) // cfg["batch"]
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, steps * cfg["epochs"])
     order = torch.Generator().manual_seed(seed)
@@ -187,11 +191,44 @@ def train(method, seed, data, cfg):
     return best_test, best_val
 
 
+CIRCUIT_LRS = [3e-4, 1e-4, 3e-5, 1e-5]
+
+
+def tune(data, seeds, smoke):
+    """dust 회로 학습률을 val 정확도로만 고른 뒤(평가에 안 쓰는 seed 100), base/frozen/dust를 비교한다."""
+    for name, cfg in SETTINGS.items():
+        if smoke:
+            cfg = {**cfg, "epochs": 1}
+        val = {}
+        for lr in CIRCUIT_LRS:
+            val[lr] = train("dust", 100, data, cfg, lr)[1]          # test 값은 버린다
+            print(f"[{name}] 선택용 circuit_lr {lr:g}: val {val[lr]:.4%}", flush=True)
+        best = max(val, key=val.get)
+        print(f"[{name}] 선택된 circuit_lr = {best:g}")
+        acc = {m: [] for m in ("base", "frozen", "dust")}
+        for seed in range(seeds):
+            for m in acc:
+                test, v = train(m, seed, data, cfg, best)
+                acc[m].append(test)
+                print(f"[{name}] seed {seed} {m:7s} test {test:.4%} (val {v:.4%})", flush=True)
+        if seeds < 2:
+            continue
+        print(f"\n=== {name} 요약 (width {WIDTH}, circuit_lr {best:g}) ===")
+        for m, v in acc.items():
+            print(f"{m:7s} {np.mean(v):.4%} +- {np.std(v, ddof=1):.4%}")
+        for other in ("base", "frozen"):
+            d = np.array(acc["dust"]) - np.array(acc[other])
+            p = stats.ttest_rel(acc["dust"], acc[other]).pvalue
+            print(f"dust - {other:6s}: {d.mean() * 100:+.3f}%p, 이긴 seed {(d > 0).sum()}/{seeds}, p={p:.3g}")
+        print(flush=True)
+
+
 def main():
     global WIDTH
     ap = argparse.ArgumentParser()
     ap.add_argument("--seeds", type=int, default=5)
     ap.add_argument("--smoke", action="store_true")    # 1 epoch, seed 1개로 동작만 확인
+    ap.add_argument("--tune-circuit-lr", action="store_true")  # dust 회로 학습률을 val로 골라 비교
     ap.add_argument("--width", type=int, default=WIDTH)  # 본류 폭. 좁히면 분기가 기여할 여지가 커진다
     a = ap.parse_args()
     WIDTH = a.width
@@ -202,6 +239,10 @@ def main():
     c = Circuit().to(DEVICE)
     probe = torch.randn(8, WIDTH, device=DEVICE)
     assert torch.allclose(c(probe), c.ste_forward(probe), atol=1e-4)
+
+    if a.tune_circuit_lr:
+        tune(data, 1 if a.smoke else a.seeds, a.smoke)
+        return
 
     for name, cfg in SETTINGS.items():
         if a.smoke:
@@ -268,3 +309,18 @@ if __name__ == "__main__":
 #       즉 이 설정에서 섭동 학습은 회로를 도움이 되게 만들지 못하고 오히려 방해했다.
 # 가설(미검증): 잡음 섞인 추정 기울기를 AdamW가 같은 크기의 걸음으로 바꿔 회로 출력이 계속 흔들리고,
 #       본류가 그 움직이는 특징을 따라가느라 손해를 본다. 회로 학습률, K, sigma는 튜닝하지 않았다.
+
+
+# ===== 실험 결과 3: 폭 32, dust 회로 학습률을 val로 선택 (--width 32 --tune-circuit-lr) =====
+#   선택용 val (seed 100)    3e-4      1e-4      3e-5      1e-5
+#     full                  85.547    86.625    86.832    87.061  -> 1e-5 선택 (격자의 가장 낮은 값)
+#     small                 78.506    78.698    78.875    78.864  -> 3e-5 선택
+#   test                   full                                   small
+#   base     85.964 +- 0.282                          78.827 +- 0.585
+#   frozen   86.595 +- 0.564                          78.534 +- 0.300
+#   dust     86.575 +- 0.526                          78.500 +- 0.386
+#   dust - base      +0.611 (4/5, p=0.077)                  -0.327 (0/5, p=0.027)
+#   dust - frozen    -0.020 (1/5, p=0.68)                   -0.034 (3/5, p=0.65)
+#
+# 결론: 학습률을 낮추면 dust의 손해는 없어지지만 frozen과 같아진다. 회로를 적게 학습시킬수록 좋았으므로
+#       full에서 base를 앞선 +0.6%p는 무작위 회로 특징의 효과이고, 섭동 학습이 더한 것은 없다.
