@@ -1,4 +1,4 @@
-"""SmallLLM 13: 섭동으로 학습하는 이진 회로를 기존 망에 '덧붙이기'.  실행: python small_llm13_perturb_circuit.py [--seeds N] [--smoke]
+"""SmallLLM 13: 섭동으로 학습하는 이진 회로를 기존 망에 '덧붙이기'.  실행: python small_llm13_perturb_circuit.py [--seeds N] [--width W] [--smoke]
 
 질문: 역전파를 쓰지 않는 섭동 학습 분기를 기존 망에 추가하면 역전파만 쓴 것보다 정확해지는가?
 
@@ -188,12 +188,15 @@ def train(method, seed, data, cfg):
 
 
 def main():
+    global WIDTH
     ap = argparse.ArgumentParser()
     ap.add_argument("--seeds", type=int, default=5)
     ap.add_argument("--smoke", action="store_true")    # 1 epoch, seed 1개로 동작만 확인
+    ap.add_argument("--width", type=int, default=WIDTH)  # 본류 폭. 좁히면 분기가 기여할 여지가 커진다
     a = ap.parse_args()
+    WIDTH = a.width
     data = load_data()
-    print(f"train/val/test = {[len(d[0]) for d in data]}")
+    print(f"train/val/test = {[len(d[0]) for d in data]}, width {WIDTH}")
 
     # 자체 점검: ste의 순전파 값이 회로 값과 같아야 공정한 비교가 된다
     c = Circuit().to(DEVICE)
@@ -248,3 +251,20 @@ if __name__ == "__main__":
 #   회로만 섭동 학습하면 손실 0.312 -> 0.273        : 섭동 추정 자체는 회로를 학습시킨다
 #   즉 학습은 되지만, 본류가 함께 학습될 때는 무작위 회로 대비 최종 정확도 이득이 없다.
 # 한계: 데이터셋 1개, K/sigma/LUT 크기는 튜닝하지 않음.
+
+
+# ===== 실험 결과 2: 본류 폭을 32로 좁힘 (--width 32, 나머지 조건 동일) =====
+#            full                                     small
+#   base     85.964 +- 0.282                          78.827 +- 0.585
+#   dust     84.998 +- 0.308  (base 대비 -0.966%p)    78.129 +- 0.153  (-0.697%p)
+#   frozen   86.595 +- 0.564  (+0.631%p, p=0.075)     78.534 +- 0.300  (-0.293%p)
+#   ste      86.896 +- 0.248  (+0.932%p, p=0.010)     78.716 +- 0.248  (-0.111%p)
+#   mlp      86.876 +- 0.458  (+0.912%p, p=0.011)     78.915 +- 0.611  (+0.088%p)
+#   paired t-test: dust - frozen  full -1.597 (p=0.004),    small -0.405 (p=0.11)
+#                  dust - ste     full -1.898 (p=0.0001),   small -0.587 (p=0.026)
+#
+# 결론: 폭을 좁히자 full에서는 분기가 도움이 되는 조건이 됐다 (ste, mlp가 base를 5/5 seed에서 이김).
+#       그런데 dust는 두 조건 모두 가장 낮았고, 회로를 무작위로 고정한 것보다도 나빴다.
+#       즉 이 설정에서 섭동 학습은 회로를 도움이 되게 만들지 못하고 오히려 방해했다.
+# 가설(미검증): 잡음 섞인 추정 기울기를 AdamW가 같은 크기의 걸음으로 바꿔 회로 출력이 계속 흔들리고,
+#       본류가 그 움직이는 특징을 따라가느라 손해를 본다. 회로 학습률, K, sigma는 튜닝하지 않았다.
